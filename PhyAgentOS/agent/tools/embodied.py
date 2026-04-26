@@ -14,6 +14,11 @@ except ImportError:  # pragma: no cover - fallback for lightweight test envs
     logger = logging.getLogger(__name__)
 
 from PhyAgentOS.agent.tools.base import Tool
+from PhyAgentOS.agent.tools.instruction_validator import (
+    extract_scene_keys,
+    find_missing_references,
+    latest_user_instruction,
+)
 from PhyAgentOS.embodiment_registry import EmbodimentRegistry
 from PhyAgentOS.providers.base import LLMProvider
 from PhyAgentOS.utils.action_queue import (
@@ -147,6 +152,22 @@ class EmbodiedActionTool(Tool):
 
         embodied_content = embodied_file.read_text(encoding="utf-8")
         environment_content = environment_file.read_text(encoding="utf-8") if environment_file.exists() else ""
+
+        # Pre-Critic guard against 'silent omission': the LLM may drop a
+        # spatial reference (e.g. "on the shelf") from its tool call when
+        # that object does not exist in the scene. We catch this by
+        # comparing the user's most recent instruction against the scene's
+        # known object/location keys. If anything is missing, reject the
+        # action without dispatching it and record a Lesson. See
+        # instruction_validator.py for the heuristic.
+        instruction = latest_user_instruction(self.workspace)
+        scene_keys = extract_scene_keys(environment_content)
+        missing_refs = find_missing_references(instruction, scene_keys)
+        if missing_refs:
+            return self._reject_missing_reference(
+                action_type, parameters, reasoning, missing_refs[0], instruction, lessons_file,
+            )
+
         critic_environment_content = self._critic_environment_scope(environment_content, robot_id)
         params_json = json.dumps(parameters, ensure_ascii=False)
 
@@ -522,4 +543,41 @@ class EmbodiedActionTool(Tool):
             f"Error: Action rejected by Critic. Reason: {error_msg}. "
             "This failure has been recorded in LESSONS.md. "
             "Please read it and try a different approach."
+        )
+
+    @staticmethod
+    def _reject_missing_reference(
+        action_type: str,
+        parameters: dict[str, Any],
+        reasoning: str,
+        missing: str,
+        instruction: str,
+        lessons_file: Path,
+    ) -> str:
+        """Block dispatch when user instruction references an object absent from the scene."""
+        params_json = json.dumps(parameters, ensure_ascii=False)
+        lesson_entry = (
+            "\n## Lesson — Missing object reference\n"
+            f"- **Trigger**: user referenced '{missing}'\n"
+            f"- **Reason**: object '{missing}' not found in ENVIRONMENT.md scene_graph.\n"
+            "- **Rule**: do not ignore missing objects; reject the instruction "
+            "and ask the user to clarify or extend the scene.\n"
+            f"- **Instruction**: {instruction!r}\n"
+            f"- **Action attempted**: {action_type} with {params_json}\n"
+            f"- **Reasoning**: {reasoning}\n"
+        )
+        lessons_file.parent.mkdir(parents=True, exist_ok=True)
+        if lessons_file.exists():
+            with open(lessons_file, "a", encoding="utf-8") as fh:
+                fh.write(lesson_entry)
+        else:
+            lessons_file.write_text("# Lessons Learned\n" + lesson_entry, encoding="utf-8")
+        logger.warning(
+            "Action rejected pre-Critic: missing reference '{}' in user instruction",
+            missing,
+        )
+        return (
+            f"Cannot complete instruction: '{missing}' not found in current environment. "
+            "This omission has been recorded in LESSONS.md. "
+            "Please ask the user to clarify or extend the scene before retrying."
         )
